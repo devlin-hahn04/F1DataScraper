@@ -1,60 +1,65 @@
-name: Run F1 Scraper and API
+name: Source coverage audit
 
 on:
   push:
     branches: [main]
-  workflow_dispatch:  # allows manual triggering
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      from_season:
+        description: First championship year to audit
+        type: number
+        default: 2024
+      to_season:
+        description: Last championship year to audit
+        type: number
+        default: 2024
+      max_requests:
+        description: Maximum direct HTTP attempts in this run
+        type: number
+        default: 100
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-
+  tests:
     runs-on: ubuntu-latest
-
-    env:
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-
+    strategy:
+      matrix:
+        python: ['3.10', '3.12']
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v3
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -c requirements.txt requests
+      - run: python -m unittest discover -s tests -v
 
-    - name: Debug environment variables
-      run: |
-        echo "SUPABASE_URL is $SUPABASE_URL"
-        echo "SUPABASE_SERVICE_ROLE_KEY is $SUPABASE_SERVICE_ROLE_KEY"
-
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.10'
-
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-
-    - name: Install Chromium and ChromeDriver
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y chromium-browser chromium-chromedriver
-        sudo apt-get install -y --no-install-recommends chromium-browser chromium-chromedriver
-
-    - name: Check Chromium and ChromeDriver locations
-      run: |
-        which chromium-browser
-        which chromedriver
-
-    - name: Run scraper (prints WDC and WCC)
-      run: |
-        python -c "from F1Scaper import getWDC, getWCC; print('WDC:', getWDC()); print('WCC:', getWCC())"
-
-    # - name: Print next race
-    #   run: |
-    #     python -c "from F1Scraper import nextrace; print('Next Race:', nextrace())"
-
-    # - name: Print driver photos 
-    #   run: |
-    #     python -c "from F1Scraper import getDriverPhotos; photos= getDriverPhotos(); print('Driver Photos:', photos)"
-
-    - name: Save scraped data to Supabase
-      run: python save_data.py
+  audit:
+    if: github.event_name == 'workflow_dispatch'
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: source-audit-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      FROM_SEASON: ${{ inputs.from_season }}
+      TO_SEASON: ${{ inputs.to_season }}
+      MAX_REQUESTS: ${{ inputs.max_requests }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -c requirements.txt requests fastf1
+      - run: python save_data.py audit --from-season "$FROM_SEASON" --to-season "$TO_SEASON" --max-requests "$MAX_REQUESTS"
+        timeout-minutes: 15
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: source-coverage-audit
+          path: exports/
+          if-no-files-found: ignore
+          retention-days: 30
