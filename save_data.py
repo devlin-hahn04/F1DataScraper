@@ -1,72 +1,49 @@
-from F1Scaper import getWDC, getWCC, getDriverPhotos, get_next_race_details, get_full_schedule  # Added get_full_schedule
-import os
-from supabase import create_client
-from dotenv import load_dotenv
+"""Entry point for bounded, resumable source coverage audits."""
+import argparse
+from pathlib import Path
+import sys
+import uuid
 
-load_dotenv()
-
-url = os.getenv("SUPABASE_URL")
-key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-
-if not url or not key:
-    raise Exception("Missing Supabase environment variables.")
-
-supabase = create_client(url, key)
+from audit import run_audit
 
 
-def save_to_supabase(all_data):
-    response = supabase.table('f1_data').insert({"data": all_data}).execute()
-    if response.data:
-        print("Data inserted successfully:", response.data)
-    else:
-        print("Insert may have failed. Raw response:", response)
+def parser():
+    p = argparse.ArgumentParser(description="Audit source coverage without publishing database records.")
+    sub = p.add_subparsers(dest="command", required=True)
+    audit = sub.add_parser("audit", help="Inventory sources and retain resumable response evidence")
+    audit.add_argument("--from-season", type=int, required=True)
+    audit.add_argument("--to-season", type=int, required=True)
+    audit.add_argument("--output", type=Path, default=Path("exports"))
+    audit.add_argument("--resume", type=Path, help="Existing audit directory; retains original observations and identity")
+    audit.add_argument("--max-requests", type=int, default=100, help="Direct HTTP attempts in this invocation, including retries (default: 100)")
+    return p
 
 
-def save_data():
-    print("Getting WDC data...")
-    wdc = getWDC()
-    
-    print("\nGetting WCC data...")
-    wcc = getWCC()
-    
-    print("\nGetting next race details...")
-    next_race_details = get_next_race_details()
-    
-    print("\nGetting driver photos...")
-    driver_photos = getDriverPhotos()
-    
-    print("\nGetting full schedule...")  # NEW
-    full_schedule = get_full_schedule()   # NEW
-
-    # Sort both dictionaries
-    wdc_sorted = sorted(wdc.items(), key=lambda item: item[1]["points"], reverse=True)
-    wdc_sorted_list = [
-        {"driver": k, "team": v["team"], "points": v["points"]}
-        for k, v in wdc_sorted
-    ]
-
-    wcc_sorted = sorted(wcc.items(), key=lambda item: int(item[1]), reverse=True)
-    wcc_sorted_list = [{"team": k, "points": int(v)} for k, v in wcc_sorted]
-
-    all_data = {
-        "drivers_championship": wdc_sorted_list,
-        "constructors_championship": wcc_sorted_list,
-        "next_race": next_race_details,
-        "driver_photos": driver_photos,
-        "full_schedule": full_schedule,  # NEW - adds full calendar
-    }
-
-    save_to_supabase(all_data)
-    print(f"\n✅ Data saved successfully!")
-    print(f"\n📅 Next Race Details:")
-    print(f"   Name: {next_race_details['name']}")
-    print(f"   Circuit: {next_race_details['circuit']}")
-    print(f"   Location: {next_race_details['location']}")
-    print(f"   Date: {next_race_details['date']}")
-    print(f"   Time: {next_race_details['time']}")
-    print(f"   Coordinates: {next_race_details['lat']}, {next_race_details['lng']}")
-    print(f"\n📆 Full Schedule: {len(full_schedule)} races found")  # NEW
+def main(argv=None):
+    p = parser()
+    args = p.parse_args(argv)
+    if not 2014 <= args.from_season <= 32767 or not 2014 <= args.to_season <= 32767 or args.from_season > args.to_season:
+        p.error("seasons must be 2014..32767 and from-season must not exceed to-season")
+    if not 1 <= args.max_requests <= 10000:
+        p.error("--max-requests must be between 1 and 10000")
+    try:
+        target = args.resume
+        if args.resume:
+            report = run_audit(args.resume, args.from_season, args.to_season, args.max_requests, True)
+        else:
+            directory = args.output / f"audit-{uuid.uuid4()}"
+            report = run_audit(directory, args.from_season, args.to_season, args.max_requests)
+            target = directory
+        print(f"Audit {report['audit_id']} {report['state']}: {target / 'report.json'}")
+        print(f"Source checks: {report['summary']}")
+        if report.get("resume"):
+            print(report["pause_reason"])
+            print(f"Resume: {report['resume']}")
+        return 1 if report["state"] != "completed" or report["summary"].get("failed", 0) else 0
+    except (OSError, ValueError) as exc:
+        print(f"audit failed: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    save_data()
+    raise SystemExit(main())
